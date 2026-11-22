@@ -1,0 +1,3 @@
+[workspace]
+members = ["compile_rhai_core", "compile_rhai_derive", "sample_app"]
+resolver = "2"

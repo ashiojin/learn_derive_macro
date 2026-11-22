@@ -1,0 +1,481 @@
+#[derive(CompileRhai)] 習得ステップバイステップコース：Rhai AST 遅延コンパイルマクロの実装ガイド
+
+外部システムとのデータ連携やスクリプト組み込みにおいて、JSON等からのデシリアライズ（ワイヤー型）と、実行時の高速な処理・評価（実行時型）を分離する設計パターンは非常に有効です。本コースでは、Rustの組み込みスクリプト言語である Rhai の AST（構文解析木）を遅延コンパイルして保持する型変換システムを題材に、カスタム #[derive(CompileRhai)] マクロを段階的に構築する手法を学びます。
+
+コースの全体像と到達目標
+
+本コースの最終目標は、ワイヤー型である構造体 Play や列挙型 Val<D> から、Rhai ASTを保持する実行時型 CompiledPlay や CompiledVal<D> への変換を行う CompileRhai トレイトの実装を、derive マクロによって自動生成できるようにすることです。
+
+型の分類	役割	型の例と構造
+ワイヤー型	JSON等から直接デシリアライズするデータ構造。スクリプト文字列を持つ。	Play { speed: Val<f32>, repeat: Val<bool> }
+Val<D> { Rhai(String), Const(D) }
+実行時型	rhai::Engine でコンパイル済みの AST を保持するデータ構造。	CompiledPlay { speed: CompiledVal<f32>, repeat: CompiledVal<bool> }
+CompiledVal<D> { Rhai(RhaiScript), Const(D) }
+
+Step 1: 手続きマクロの基礎と Workspace 構成
+
+1. 理論・背景資料
+
+Rustのマクロには、宣言的マクロ（macro_rules!）と手続きマクロ（Procedural Macros）の2種類が存在します。
+
+* 宣言的マクロ (macro_rules!): トークン列のパターンマッチングによるテキスト置換。
+* 手続きマクロ: Rustのトークン列（TokenStream）を引数として受け取り、任意処理を行った後に新しい TokenStream を返却する Rust 関数。
+
+手続きマクロには「Deriveマクロ」「Attributeマクロ」「Function-likeマクロ」の3種類があり、本コースで作成する #[derive(CompileRhai)] は Derive マクロに該当します。
+
+手続きマクロを定義するクレートは、Cargo.toml において proc-macro = true フラグを指定する必要があります。このクレートはコンパイラプラグインとしてコンパイル時にホスト環境で実行される特殊なバイナリ/ライブラリとなるため、通常の関数の再利用やトレイト定義を直接エクスポートすることはできません。そのため、「トレイト定義を含む基盤ライブラリクレート」 と 「マクロ定義専用クレート」 を分けた Cargo Workspace 構成を作成するのが定番の設計原則です。
+
+2. ハンズオン・スケルトンコード
+
+ルートの Cargo.toml (Workspace)
+
+[workspace]
+members = [
+    "compile_rhai_core",
+    "compile_rhai_derive",
+    "example_app",
+]
+resolver = "2"
+
+
+マクロクレート compile_rhai_derive/Cargo.toml
+
+[package]
+name = "compile_rhai_derive"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+proc-macro = true
+
+[dependencies]
+proc-macro2 = "1.0"
+quote = "1.0"
+syn = { version = "2.0", features = ["full", "extra-traits"] }
+
+
+マクロ定義 compile_rhai_derive/src/lib.rs (最小構成)
+
+use proc_macro::TokenStream;
+use quote::quote;
+use syn::{parse_macro_input, DeriveInput};
+
+#[proc_macro_derive(CompileRhai)]
+pub fn derive_compile_rhai(input: TokenStream) -> TokenStream {
+    // 構文木（DeriveInput）へパース
+    let input = parse_macro_input!(input as DeriveInput);
+    let name = input.ident;
+
+    // トークン列を組み立てる（まずは固定のテスト用展開）
+    let expanded = quote! {
+        // デバッグ用: マクロが正しく適用されたことを確認するためのダミー実装
+        impl #name {
+            pub fn macro_installed(&self) -> &'static str {
+                concat!(stringify!(#name), " has CompileRhai derived!")
+            }
+        }
+    };
+
+    TokenStream::from(expanded)
+}
+
+
+3. 演習問題と解答・解説
+
+演習問題 1-1
+
+なぜ #[derive] マクロを定義するコードを、通常のアプリクレート（example_app）や基盤トレイト定義クレート（compile_rhai_core）と同じクレートに直接書くことができないのでしょうか？
+
+解答・解説 1-1
+
+Rust のコンパイルモデルにおいて、proc-macro = true と指定されたクレートは、コンパイラ自身のプロセス内でロードされて実行される「ホストターゲット向け動的ライブラリ」としてビルドされます。一方、通常クレートは「ターゲットアーキテクチャ向け」にビルドされます。コンパイル時実行と実行時コードのビルドターゲットやコンパイラ内部依存関係を明確に分離するため、マクロ定義は専用クレートに切り出す必要があります。
+
+Step 2: 変換トレイト（CompileRhai）の設計と型変換モデル
+
+1. 理論・背景資料
+
+遅延コンパイル（設計パターンB）では、外部から受け取った JSON などを即座にコンパイルせず、まずワイヤー型にデシリアライズします。その後、アプリケーション側で設定した rhai::Engine（カスタム関数や安全な制限オプションが登録されたインスタンス）を渡して、実行時型へと一括変換します。
+
+この変換処理を統一的に扱うため、CompileRhai トレイトを定義します。
+
+2. ハンズオン・スケルトンコード
+
+基盤クレート compile_rhai_core/src/lib.rs
+
+use rhai::{Engine, ParseError, AST};
+
+/// Rhai AST を保持するラッパー構造体
+#[derive(Debug, Clone)]
+pub struct RhaiScript {
+    pub ast: AST,
+}
+
+/// JSON デシリアライズ用のワイヤー型 enum
+#[derive(Debug, Clone)]
+pub enum Val<D> {
+    Rhai(String),
+    Const(D),
+}
+
+/// AST 保持用の実行時型 enum
+#[derive(Debug, Clone)]
+pub enum CompiledVal<D> {
+    Rhai(RhaiScript),
+    Const(D),
+}
+
+/// Rhai遅延コンパイルを実行する抽象トレイト
+pub trait CompileRhai {
+    type Compiled;
+    type Error;
+
+    fn compile_rhai(self, engine: &Engine) -> Result<Self::Compiled, Self::Error>;
+}
+
+// --- Val<D> に対する CompileRhai の手動実装 ---
+impl<D> CompileRhai for Val<D> {
+    type Compiled = CompiledVal<D>;
+    type Error = ParseError;
+
+    fn compile_rhai(self, engine: &Engine) -> Result<Self::Compiled, Self::Error> {
+        match self {
+            Val::Rhai(script_str) => {
+                // rhai::Engine を用いて文字列を AST へコンパイル
+                let ast = engine.compile(&script_str)?;
+                Ok(CompiledVal::Rhai(RhaiScript { ast }))
+            }
+            Val::Const(val) => Ok(CompiledVal::Const(val)),
+        }
+    }
+}
+
+
+ワイヤー型 Play と手動での変換実装
+
+#[derive(Debug, Clone)]
+pub struct Play {
+    pub speed: Val<f32>,
+    pub repeat: Val<bool>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CompiledPlay {
+    pub speed: CompiledVal<f32>,
+    pub repeat: CompiledVal<bool>,
+}
+
+// マクロが自動生成すべきコードの目標イメージ
+impl CompileRhai for Play {
+    type Compiled = CompiledPlay;
+    type Error = ParseError;
+
+    fn compile_rhai(self, engine: &Engine) -> Result<Self::Compiled, Self::Error> {
+        Ok(CompiledPlay {
+            speed: self.speed.compile_rhai(engine)?,
+            repeat: self.repeat.compile_rhai(engine)?,
+        })
+    }
+}
+
+
+3. 演習問題と解答・解説
+
+演習問題 2-1
+
+手動実装した Play::compile_rhai メソッド内において、self.speed.compile_rhai(engine)? のように ? 演算子を使用できるのはなぜでしょうか？
+
+解答・解説 2-1
+
+self.speed は Val<f32> 型であり、Val<f32> に対する CompileRhai の Error 関連型が rhai::ParseError と定義されているからです。Play の CompileRhai::Error も同じく rhai::ParseError に統一されているため、各フィールドのコンパイル時に発生したエラーを ? 演算子によって上位へそのまま移送（早期リターン）できます。
+
+Step 3: 構造体（struct）への動的 derive マクロ実装
+
+1. 理論・背景資料
+
+syn クレートを用いると、Rust コードのトークン列を抽象構文木（AST）である syn::DeriveInput にパースできます。構造体の名前付きフィールド情報をパースし、各フィールドに対して compile_rhai 呼び出しを行うコードを生成します。
+
+* input.ident: 対象構造体の識別子（例: Play）
+* input.data: 型のデータ構造（syn::Data::Struct, syn::Data::Enum 等）
+* quote! の #(#field_conversions),*: イテレータ要素をカンマ区切りで繰り返し展開
+
+デフォルトの命名規約として、構造体 X の実行時型を CompiledX とみなして生成するロジックを組み込みます。
+
+2. ハンズオン・スケルトンコード
+
+compile_rhai_derive/src/lib.rs (構造体対応マクロ)
+
+use proc_macro::TokenStream;
+use quote::quote;
+use syn::{parse_macro_input, Data, DeriveInput, Fields, Ident};
+
+#[proc_macro_derive(CompileRhai)]
+pub fn derive_compile_rhai(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+
+    let struct_name = &input.ident;
+    // 実行時型名を "Compiled" + 元の型名 と仮定 (例: Play -> CompiledPlay)
+    let compiled_struct_name = Ident::new(
+        &format!("Compiled{}", struct_name),
+        struct_name.span(),
+    );
+
+    let expanded = match input.data {
+        Data::Struct(data_struct) => match data_struct.fields {
+            Fields::Named(fields_named) => {
+                // 名前付きフィールドの変換コード文節を収集
+                let field_conversions = fields_named.named.iter().map(|f| {
+                    let field_name = &f.ident;
+                    quote! {
+                        #field_name: self.#field_name.compile_rhai(engine)?
+                    }
+                });
+
+                quote! {
+                    impl compile_rhai_core::CompileRhai for #struct_name {
+                        type Compiled = #compiled_struct_name;
+                        type Error = rhai::ParseError;
+
+                        fn compile_rhai(
+                            self,
+                            engine: &rhai::Engine
+                        ) -> Result<Self::Compiled, Self::Error> {
+                            Ok(#compiled_struct_name {
+                                #(#field_conversions),*
+                            })
+                        }
+                    }
+                }
+            }
+            _ => unimplemented!("Unsatisfied field pattern: only named fields are supported."),
+        },
+        _ => unimplemented!("Only structs are supported in Step 3."),
+    };
+
+    TokenStream::from(expanded)
+}
+
+
+3. 演習問題と解答・解説
+
+演習問題 3-1
+
+上記マクロコードにおいて、fields_named.named.iter().map(...) のイテレータ処理内で生成している quote! の式と、それを埋め込む外側の quote! 内での #(#field_conversions),* の動作関係を説明してください。
+
+解答・解説 3-1
+
+内側の map では、各フィールド識別子（speed, repeat など）を取り出し、speed: self.speed.compile_rhai(engine)? というトークン列の要素（proc_macro2::TokenStream）をイテレータとして生成しています。外側の quote! において #(#field_conversions),* と記述することで、イテレータ内の各要素がカンマ区切りで展開され、結果として構造体リテラルの初期化構文 CompiledPlay { speed: self.speed.compile_rhai(engine)?, repeat: self.repeat.compile_rhai(engine)? } が自動生成されます。
+
+Step 4: 列挙型（enum）およびジェネリクスへの対応
+
+1. 理論・背景資料
+
+Val<D> のような generic enum にマクロを適応させるには、次の2つの高度な処理が必要です。
+
+1. syn::Data::Enum のバリアント分解と match 式生成: タプルバリアント Rhai(String) や Const(D) に応じた match アームを生成する。
+2. ジェネリクス境界（Bounds）の自動追加: 型パラメータ D が存在する場合、生成される impl<D> CompileRhai for Val<D> の where 句に D: CompileRhai という境界を追加しなければ、Const(val) 内の val.compile_rhai(engine) が型チェックを通過しません。
+
+syn::Generics の make_where_clause() および split_for_impl() を使用することで、ジェネリクス境界の操作を安全に行うことができます。
+
+2. ハンズオン・スケルトンコード
+
+ジェネリクス境界追加ヘルパーと Enum 対応マクロ
+
+use proc_macro::TokenStream;
+use quote::quote;
+use syn::{
+    parse_macro_input, parse_quote, Data, DeriveInput, Fields, GenericParam, Generics, Ident,
+};
+
+#[proc_macro_derive(CompileRhai)]
+pub fn derive_compile_rhai(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+
+    let name = &input.ident;
+    let compiled_name = Ident::new(&format!("Compiled{}", name), name.span());
+
+    // 型パラメータに CompileRhai 境界を追加する
+    let generics = add_trait_bounds(input.generics);
+    let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
+
+    let expanded = match input.data {
+        Data::Struct(_) => {
+            // Step 3と同様の処理（省略）
+            quote! {}
+        }
+        Data::Enum(data_enum) => {
+            let arms = data_enum.variants.iter().map(|variant| {
+                let var_ident = &variant.ident;
+                match &variant.fields {
+                    Fields::Unnamed(fields) if fields.unnamed.len() == 1 => {
+                        quote! {
+                            #name::#var_ident(val) => {
+                                Ok(#compiled_name::#var_ident(val.compile_rhai(engine)?))
+                            }
+                        }
+                    }
+                    Fields::Unit => {
+                        quote! {
+                            #name::#var_ident => Ok(#compiled_name::#var_ident)
+                        }
+                    }
+                    _ => unimplemented!("Unsupported variant format"),
+                }
+            });
+
+            quote! {
+                impl #impl_generics compile_rhai_core::CompileRhai for #name #ty_generics #where_clause {
+                    type Compiled = #compiled_name #ty_generics;
+                    type Error = rhai::ParseError;
+
+                    fn compile_rhai(
+                        self,
+                        engine: &rhai::Engine
+                    ) -> Result<Self::Compiled, Self::Error> {
+                        match self {
+                            #(#arms,)*
+                        }
+                    }
+                }
+            }
+        }
+        _ => unimplemented!("Unsatisfied data kind"),
+    };
+
+    TokenStream::from(expanded)
+}
+
+/// 全ての型パラメータ D に `D: compile_rhai_core::CompileRhai` 境界を追加する関数
+fn add_trait_bounds(mut generics: Generics) -> Generics {
+    for param in &mut generics.params {
+        if let GenericParam::Type(ref mut type_param) = *param {
+            type_param
+                .bounds
+                .push(parse_quote!(compile_rhai_core::CompileRhai));
+        }
+    }
+    generics
+}
+
+
+3. 演習問題と解答・解説
+
+演習問題 4-1
+
+generics.split_for_impl() から返される3つの要素（impl_generics, ty_generics, where_clause）は、生成コードのどの位置にそれぞれ配置されるべきですか？
+
+解答・解説 4-1
+
+* impl_generics: impl キーワードの直後（例: impl<D: CompileRhai>）。トレイト実装ブロック自体のジェネリクス宣言に配置します。
+* ty_generics: 対象型名および関連型の直後（例: for Val<D> や type Compiled = CompiledVal<D>）。型が使用する具体引数の位置に配置します。
+* where_clause: 型定義および宣言の末尾（例: where D: CompileRhai）。追加の型制約を指定する位置に配置します。
+
+Step 5: カスタム属性・エラー報告・cargo expand 検証
+
+1. 理論・背景資料
+
+マクロの実用性を高めるためには、以下の2点が不可欠です。
+
+1. ヘルパー属性による柔軟性: 命名規約（Compiled + 型名）に従わない場合にも対応できるよう、#[compile_rhai(compiled = CustomType)] のような属性で明示的に変換先型を指定できるようにする。
+2. 適切な診断エラー（Diagnostics）: 未対応の型構造（Unionや複雑な構文）が渡された場合、マクロ内で panic! するのではなく、syn::Error::new_spanned を返して該当するコード位置に赤線波線コンパイルエラーを表示させる。
+
+また、開発・デバッグ時には cargo expand コマンドを使用することで、マクロが展開した生の Rust コードを確認し、構文エラーや意図しないコード生成を迅速に特定できます。
+
+2. ハンズオン・スケルトンコード
+
+ヘルパー属性と syn::Error 対応の実装
+
+use proc_macro::TokenStream;
+use quote::quote;
+use syn::{
+    parse_macro_input, parse_quote, Attribute, Data, DeriveInput, Error, Ident, LitStr, Result,
+};
+
+// ヘルパー属性 #[compile_rhai(...)] の宣言
+#[proc_macro_derive(CompileRhai, attributes(compile_rhai))]
+pub fn derive_compile_rhai(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+
+    match expand_derive_compile_rhai(input) {
+        Ok(expanded) => TokenStream::from(expanded),
+        Err(err) => TokenStream::from(err.to_compile_error()),
+    }
+}
+
+fn expand_derive_compile_rhai(input: DeriveInput) -> Result<proc_macro2::TokenStream> {
+    let name = &input.ident;
+
+    // 属性から target の型名を取得。無ければデフォルト命名規則を適用
+    let compiled_name = get_compiled_type_from_attrs(&input.attrs)?
+        .unwrap_or_else(|| Ident::new(&format!("Compiled{}", name), name.span()));
+
+    match input.data {
+        Data::Struct(_data_struct) => {
+            // 構造体の処理コード
+            Ok(quote! { /* ... */ })
+        }
+        Data::Enum(_data_enum) => {
+            // Enumの処理コード
+            Ok(quote! { /* ... */ })
+        }
+        Data::Union(data_union) => {
+            // Union は非対応のため、明示的にスパン付きエラーを返却
+            Err(Error::new_spanned(
+                data_union.union_token,
+                "CompileRhai cannot be derived for Rust union types.",
+            ))
+        }
+    }
+}
+
+/// #[compile_rhai(compiled = TargetType)] 属性を抽出する解析ヘルパー
+fn get_compiled_type_from_attrs(attrs: &[Attribute]) -> Result<Option<Ident>> {
+    for attr in attrs {
+        if attr.path().is_ident("compile_rhai") {
+            let mut target_ident: Option<Ident> = None;
+            attr.parse_nested_meta(|meta| {
+                if meta.path.is_ident("compiled") {
+                    let value = meta.value()?;
+                    target_ident = Some(value.parse()?);
+                    Ok(())
+                } else {
+                    Err(meta.error("unrecognized compile_rhai attribute key"))
+                }
+            })?;
+            return Ok(target_ident);
+        }
+    }
+    Ok(None)
+}
+
+
+デバッグコマンド (cargo expand)
+
+# cargo-expand のインストール
+cargo install cargo-expand
+
+# example_app 内でマクロを展開して確認
+cargo expand --package example_app
+
+
+3. 演習問題と解答・解説
+
+演習問題 5-1
+
+マクロ内部でエラーが発生した際、panic!("Error message") を使用する代わりに syn::Error::new_spanned(...).to_compile_error() を使用して TokenStream を返却することの最大のメリットは何ですか？
+
+解答・解説 5-1
+
+panic! を使用すると、コンパイラ全体がパニックのバックトレースを表示し、エラーが発生した正確なソースコード上の行やトークン位置（Span情報）がユーザーに伝わらなくなります。一方 syn::Error::new_spanned と to_compile_error() を使用すると、コンパイラ標準の compile_error!(...) マクロが生成され、IDEやターミナル上でエラーの起因となった型や属性の正確な位置に赤色波線付きのエラーメッセージを表示させることができます。
+
+コースのまとめと次のステップ
+
+本コースを通じて、以下のメタプログラミング手法を獲得しました。
+
+1. Cargo Workspace によるマクロと通常ライブラリの明確な境界設計
+2. CompileRhai トレイト によるワイヤー型と AST 保持型の変換インターフェース構築
+3. syn と quote を用いた構造体フィールドおよび enum バリアントの動的コード生成
+4. syn::Generics を利用した自動トレイト境界の付与
+5. ヘルパー属性パース と syn::Error による安全で使いやすいマクロの堅牢化
+
+次のステップとして、属性パースをさらに拡張し、フィールド単位でのカスタムコンパイル関数の指定（例: #[compile_rhai(skip)] や #[compile_rhai(with = "custom_fn")]）の実装に挑戦してみましょう。
+
