@@ -1,4 +1,4 @@
-use compile_rhai_core::{CompiledRhai, CompiledVal, Val};
+use compile_rhai_core::prelude::*;
 use compile_rhai_derive::CompileRhai;
 use rhai::{Dynamic, Engine, FLOAT};
 use serde::{Deserialize, Serialize};
@@ -58,9 +58,10 @@ fn check_core() {
     println!("Compiled Play: {:?}", compiled);
 
     if let CompiledVal::Rhai(rhai_script) = compiled.speed {
-        let result = engine.eval_ast::<Dynamic>(&rhai_script.ast).expect("Failed to evaluate speed");
-        let result = result.try_cast_result::<FLOAT>();
-        let result: f32 = result.expect("Failed to cast result to f32") as f32;
+        // let result = engine.eval_ast::<Dynamic>(&rhai_script.ast).expect("Failed to evaluate speed");
+        // let result = result.try_cast_result::<FLOAT>();
+        // let result: f32 = result.expect("Failed to cast result to f32") as f32;
+        let result = engine.eval_ast_coerce::<f32>(&rhai_script.ast).expect("Failed to evaluate speed");
         println!("- Evaluated speed: {:?}", result);
     } else {
         panic!("Expected speed to be a Rhai script");

@@ -1,6 +1,12 @@
 use rhai::{AST, Engine, ParseError};
 use serde::{Deserialize, Serialize};
 
+mod from_dynamic;
+
+pub mod prelude {
+    pub use crate::from_dynamic::{EvalAstCoerce, FromRhaiDynamic};
+    pub use crate::{CompiledRhai, CompiledVal, RhaiScript, Val};
+}
 
 /// A value that can either be a Rhai script or a constant value of type `V`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
