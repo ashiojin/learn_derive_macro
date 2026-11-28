@@ -1,14 +1,43 @@
-pub fn add(left: u64, right: u64) -> u64 {
-    left + right
+use rhai::{AST, Engine, ParseError};
+use serde::{Deserialize, Serialize};
+
+
+/// A value that can either be a Rhai script or a constant value of type `V`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum Val<V> {
+    Rhai(String),
+    Const(V),
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+#[derive(Debug, Clone)]
+pub struct RhaiScript {
+    pub ast: AST,
+}
 
-    #[test]
-    fn it_works() {
-        let result = add(2, 2);
-        assert_eq!(result, 4);
+#[derive(Debug, Clone)]
+pub enum CompiledVal<V> {
+    Rhai(RhaiScript),
+    Const(V),
+}
+
+pub trait CompiledRhai {
+    type Compiled;
+    type Error;
+
+    fn comiple_rhai(self, engine: &Engine) -> Result<Self::Compiled, Self::Error>;
+}
+
+impl <V> CompiledRhai for Val<V> {
+    type Compiled = CompiledVal<V>;
+    type Error = ParseError;
+
+    fn comiple_rhai(self, engine: &Engine) -> Result<Self::Compiled, Self::Error> {
+        match self {
+            Val::Rhai(script_str) => {
+                let ast = engine.compile(script_str)?;
+                Ok(CompiledVal::Rhai(RhaiScript{ ast }))
+            }
+            Val::Const(value) => Ok(CompiledVal::Const(value))
+        }
     }
 }

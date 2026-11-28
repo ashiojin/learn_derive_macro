@@ -1,3 +1,7 @@
 [workspace]
 members = ["compile_rhai_core", "compile_rhai_derive", "sample_app"]
 resolver = "2"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+rhai = { version = "1.27" }
