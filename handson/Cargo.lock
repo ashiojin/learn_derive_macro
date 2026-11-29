@@ -74,6 +74,7 @@ dependencies = [
 name = "compile_rhai_derive"
 version = "0.1.0"
 dependencies = [
+ "compile_rhai_core",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
